@@ -44,6 +44,12 @@ internal sealed class TransportPatches : IDisposable
         internal bool IsP2P;
         internal int RawBytes, ProcessedBytes;
         internal long? CodecTicks;
+#if SERVER
+        internal bool EncodedEvent;
+        internal int EventSlot;
+        internal bool Repeat;
+        internal ushort EventAck;
+#endif
     }
 
     [ThreadStatic] private static SendScope scope;
@@ -55,6 +61,19 @@ internal sealed class TransportPatches : IDisposable
     internal long CachedEvents => codec.EventCacheHits;
     internal long MergedFinalizes;
     internal long MergedFinalizeBytes;
+    internal bool AdaptiveRetries { get; set; }
+    private readonly object retryLock = new();
+    private (long Count, long Bytes, long Skipped, long SkippedBytes) retries;
+
+    internal (long Count, long Bytes, long Skipped, long SkippedBytes) TakeEventRetries()
+    {
+        lock (retryLock)
+        {
+            var sample = retries;
+            retries = default;
+            return sample;
+        }
+    }
 #endif
 
     internal TransportPatches(Harmony harmony) => this.harmony = harmony;
@@ -71,6 +90,8 @@ internal sealed class TransportPatches : IDisposable
 #else
         internal byte[]? LastFinalize;
         internal long FinalizeTime;
+        internal Client? Recipient;
+        internal EventRetryWindow? Retries;
 #endif
     }
 
@@ -148,7 +169,7 @@ internal sealed class TransportPatches : IDisposable
                 Console.WriteLine($"[ZstdNet] P2P compression unavailable: {error.Message}");
             }
 #if SERVER
-            InstallFinalizeFilter(peerType);
+            InstallSendFilter(peerType);
 #endif
             enabled = true;
         }
@@ -185,7 +206,7 @@ internal sealed class TransportPatches : IDisposable
 #endif
 
 #if SERVER
-    private void InstallFinalizeFilter(Type peerType)
+    private void InstallSendFilter(Type peerType)
     {
         var forward = AccessTools.DeclaredMethod(peerType, "ForwardToLidgren",
             new[] { typeof(IWriteMessage), typeof(NetworkConnection), typeof(DeliveryMethod) });
@@ -197,25 +218,62 @@ internal sealed class TransportPatches : IDisposable
         }
         catch (Exception error)
         {
-            Console.WriteLine($"[ZstdNet] Finalize filter unavailable: {error.Message}");
+            Console.WriteLine($"[ZstdNet] Send filter unavailable: {error.Message}");
         }
     }
 
-    // Compare the final serialized bytes. The first unreliable request may have been lost,
-    // so only a reliable reply accepted by Lidgren starts the short duplicate window.
+    private static bool HasExclusiveSendPatch(MethodBase method)
+    {
+        var patches = Harmony.GetPatchInfo(method);
+        return patches != null && patches.Prefixes.Count == 1 && patches.Postfixes.Count == 1 &&
+            patches.Transpilers.Count == 0 && patches.Finalizers.Count == 0;
+    }
+
+    // Filter only negotiated game sends at the last step before Lidgren takes ownership.
     private static bool ForwardPrefix(IWriteMessage __0, NetworkConnection __1, DeliveryMethod __2,
         MethodBase __originalMethod, ref NetSendResult __result, out PeerState? __state)
     {
         __state = null;
-        if (__2 != DeliveryMethod.Reliable || !scope.CanCompress || scope.Message is not { } raw ||
-            raw.Buffer[0] != (byte)ServerPacketHeader.STARTGAMEFINALIZE ||
+        if (!scope.CanCompress || scope.Message is not { } raw ||
+            !(scope.EncodedEvent && __2 == DeliveryMethod.Unreliable ||
+              __2 == DeliveryMethod.Reliable && raw.Buffer[0] == (byte)ServerPacketHeader.STARTGAMEFINALIZE) ||
             current is not { enabled: true } instance || !instance.peers.TryGetValue(__1, out var peer) ||
             !peer.CanEncode || __0.LengthBytes is <= 0 or > PacketCodec.MaximumWireMessage) return true;
-        var patches = Harmony.GetPatchInfo(__originalMethod);
-        if (patches == null || patches.Prefixes.Count != 1 || patches.Postfixes.Count != 1 ||
-            patches.Transpilers.Count != 0 || patches.Finalizers.Count != 0) return true;
         lock (peer)
         {
+            if (scope.EncodedEvent)
+            {
+                if (peer.Recipient is not { } client || !ReferenceEquals(client.Connection, __1) ||
+                    (!instance.AdaptiveRetries && !instance.MeasureTraffic)) return true;
+                var window = peer.Retries ??= new EventRetryWindow();
+                scope.EventAck = client.LastRecvEntityEventID;
+                var decision = window.Inspect(raw.Buffer.AsSpan(0, raw.LengthBytes), Environment.TickCount64,
+                    scope.EventAck, client.Ping, instance.AdaptiveRetries, out scope.EventSlot);
+                scope.Repeat = decision != EventRetryWindow.Decision.Send;
+                bool skip = decision == EventRetryWindow.Decision.Skip && HasExclusiveSendPatch(__originalMethod);
+                if (scope.Repeat && instance.MeasureTraffic)
+                {
+                    lock (instance.retryLock)
+                    {
+                        instance.retries.Count++;
+                        instance.retries.Bytes += __0.LengthBytes;
+                        if (skip)
+                        {
+                            instance.retries.Skipped++;
+                            instance.retries.SkippedBytes += __0.LengthBytes;
+                        }
+                    }
+                }
+                if (skip)
+                {
+                    scope.ProcessedBytes = 0;
+                    __result = NetSendResult.Queued;
+                    return false;
+                }
+                __state = peer;
+                return true;
+            }
+            if (!HasExclusiveSendPatch(__originalMethod)) return true;
             if (peer.LastFinalize != null && Stopwatch.GetElapsedTime(peer.FinalizeTime).TotalMilliseconds < 50 &&
                 __0.Buffer.AsSpan(0, __0.LengthBytes).SequenceEqual(peer.LastFinalize))
             {
@@ -233,9 +291,17 @@ internal sealed class TransportPatches : IDisposable
 
     private static void ForwardPostfix(IWriteMessage __0, NetSendResult __result, PeerState? __state, bool __runOriginal)
     {
-        if (__state == null || !__runOriginal || __result is not (NetSendResult.Sent or NetSendResult.Queued)) return;
+        if (__state == null || !__runOriginal) return;
+        bool accepted = __result is NetSendResult.Sent or NetSendResult.Queued;
         lock (__state)
         {
+            if (scope.EncodedEvent && scope.Message is { } raw)
+            {
+                __state.Retries?.Complete(scope.EventSlot, raw.Buffer.AsSpan(0, raw.LengthBytes),
+                    Environment.TickCount64, scope.EventAck, scope.Repeat, accepted);
+                return;
+            }
+            if (!accepted) return;
             __state.LastFinalize = __0.Buffer.AsSpan(0, __0.LengthBytes).ToArray();
             __state.FinalizeTime = Stopwatch.GetTimestamp();
         }
@@ -372,6 +438,9 @@ internal sealed class TransportPatches : IDisposable
         if (current is not { enabled: true } instance || !ReferenceEquals(scope.Message, __instance)) return;
         scope.RawBytes = __instance.LengthBytes;
         scope.ProcessedBytes = scope.IsP2P && __2 > P2PSinglePacketLimit ? scope.RawBytes : __2;
+#if SERVER
+        if (scope.CodecTicks.HasValue && __1 && PacketCodec.IsEventFrame(__result)) scope.EncodedEvent = true;
+#endif
         if (!__0 || !scope.CanCompress) return;
         // Respect an earlier patch that transformed or replaced the game's payload.
         int baseline = __2;
@@ -388,6 +457,9 @@ internal sealed class TransportPatches : IDisposable
             __result = encoded;
             __1 = true;
             __2 = encoded.Length;
+#if SERVER
+            scope.EncodedEvent = PacketCodec.IsEventFrame(encoded);
+#endif
         }
         scope.ProcessedBytes = __2;
         scope.CodecTicks = elapsed;
@@ -432,6 +504,14 @@ internal sealed class TransportPatches : IDisposable
         if (__state.Bytes <= 0 || current is not { enabled: true } instance) return;
         if (__state.Start != 0)
             decompressionTime!.SetValue(__instance, Stopwatch.GetElapsedTime(__state.Start));
+#if SERVER
+        if ((instance.AdaptiveRetries || instance.MeasureTraffic) && __instance.LengthBytes > 0 &&
+            __instance.Buffer[0] == (byte)ClientPacketHeader.UPDATE_INGAME &&
+            __instance.Sender is { } sender && instance.peers.TryGetValue(sender, out var peer) && peer.Recipient != null)
+        {
+            lock (peer) (peer.Retries ??= new EventRetryWindow()).ObserveUpdate(Environment.TickCount64);
+        }
+#endif
         if (instance.MeasureTraffic)
             instance.Incoming.Record(__instance.LengthBytes, __state.Bytes, __state.CodecTicks);
     }

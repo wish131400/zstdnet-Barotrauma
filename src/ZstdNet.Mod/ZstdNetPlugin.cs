@@ -38,6 +38,9 @@ public sealed class ZstdNetPlugin : IBarotraumaPlugin
             networking.RegisterNetworkHeaders<Header>();
             settings = StatisticsSettings.Load();
             patches = new TransportPatches(harmony) { MeasureTraffic = settings.Enabled };
+#if SERVER
+            patches.AdaptiveRetries = settings.AdaptiveRetries;
+#endif
             patches.Install();
 #if CLIENT
             clientPeer = AccessTools.Property(typeof(GameClient), "ClientPeer")
@@ -115,6 +118,7 @@ public sealed class ZstdNetPlugin : IBarotraumaPlugin
         if (state.CanEncode && Stopwatch.GetElapsedTime(state.LastHandshake).TotalSeconds < 1) return;
 
         bool repeat = state.CanEncode;
+        if (conn.GetType().Name == "LidgrenConnection") state.Recipient = client;
         state.LastHandshake = Stopwatch.GetTimestamp();
         state.CanDecode = true;
         networking.SendToClient(client, Header.Ack, message);
@@ -160,10 +164,12 @@ public sealed class ZstdNetPlugin : IBarotraumaPlugin
         long hits = transport.CachedEvents;
         long merged = Interlocked.Read(ref transport.MergedFinalizes);
         long mergedBytes = Interlocked.Read(ref transport.MergedFinalizeBytes);
+        var retries = transport.TakeEventRetries();
         string Rate(TrafficSnapshot s) => $"{s.RawBytes / seconds:F0} -> {s.ProcessedBytes / seconds:F0} B/s ({s.SavingPercent:F1}% saved)";
         Console.WriteLine($"[ZstdNet] {seconds:F1}s payload | TX {Rate(sent)} | RX {Rate(received)} | total {Rate(sent + received)} | " +
             $"encode {sent.AverageMicroseconds:F2} us/msg, decode {received.AverageMicroseconds:F2} us/msg | " +
-            $"cache hits {hits - lastHits}, merged {merged - lastMerged} ({mergedBytes - lastMergedBytes} B)");
+            $"cache hits {hits - lastHits}, merged {merged - lastMerged} ({mergedBytes - lastMergedBytes} B) | " +
+            $"event repeats {retries.Count} ({retries.Bytes} B), skipped {retries.Skipped} ({retries.SkippedBytes} B), adaptive={transport.AdaptiveRetries}");
         (lastHits, lastMerged, lastMergedBytes) = (hits, merged, mergedBytes);
 #endif
     }

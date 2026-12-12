@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ContentPackage name="ZstdNet" modversion="0.6.4" corepackage="False" gameversion="1.15.38.1">
+<ContentPackage name="ZstdNet" modversion="0.6.5" corepackage="False" gameversion="1.15.38.1">
   <PluginInfo file="%ModDir%/PluginInfo.xml" />
 </ContentPackage>

@@ -177,6 +177,70 @@ foreach (var (raw, frame) in events.AsEnumerable().Reverse())
     throw new InvalidOperationException("Server accepted a downstream event frame.");
 }
 Console.WriteLine("Event timestamps, cache collisions, initial sync, cold receiver and ordering: PASS");
+
+var retryPacket = events.First(pair => pair.Raw.Length == 1000).Raw.ToArray();
+retryPacket.AsSpan(1, 12).Clear();
+BitConverter.TryWriteBytes(retryPacket.AsSpan(17), (ushort)3);
+BitConverter.TryWriteBytes(retryPacket.AsSpan(21), (ushort)3);
+var retryWindow = new EventRetryWindow();
+bool SkipAt(long time, ushort ack = 0, bool accepted = true, bool enabled = true, ushort ping = 20)
+{
+    BitConverter.TryWriteBytes(retryPacket.AsSpan(1), time * 0.001f);
+    var decision = retryWindow.Inspect(retryPacket, time, ack, ping, enabled, out int slot);
+    if (decision == EventRetryWindow.Decision.Skip) return true;
+    retryWindow.Complete(slot, retryPacket, time, ack, decision == EventRetryWindow.Decision.Repeat, accepted);
+    return false;
+}
+void StartBurst()
+{
+    retryWindow = new EventRetryWindow();
+    retryWindow.ObserveUpdate(0);
+    Check(!SkipAt(10) && !SkipAt(100) && !SkipAt(190), "Must transmit the original and first two retries.");
+}
+StartBurst();
+Check(SkipAt(280) && !SkipAt(370) && !SkipAt(460), "Backoff must be bounded.");
+StartBurst();
+retryWindow.ObserveUpdate(200);
+Check(!SkipAt(280), "Repeated ACK can indicate a missing event.");
+StartBurst();
+Check(!SkipAt(280, ack: 1), "ACK progress must resume sending.");
+retryWindow = new EventRetryWindow();
+retryWindow.ObserveUpdate(0);
+Check(!SkipAt(10, 2) && !SkipAt(110, 2) && !SkipAt(210, 2) && !SkipAt(310, 2), "Never defer the first missing event.");
+retryWindow = new EventRetryWindow();
+retryWindow.ObserveUpdate(0);
+BitConverter.TryWriteBytes(retryPacket.AsSpan(17), (ushort)0);
+Check(!SkipAt(10, 65535) && !SkipAt(110, 65535) && !SkipAt(210, 65535) && !SkipAt(310, 65535), "Wrapped head event skipped.");
+BitConverter.TryWriteBytes(retryPacket.AsSpan(17), (ushort)3);
+StartBurst();
+Check(!SkipAt(280, ping: 400) && !SkipAt(370, enabled: false), "High ping or disabled guard.");
+StartBurst();
+Check(!SkipAt(210, accepted: false) && !SkipAt(280) && !SkipAt(370) && !SkipAt(460), "Failed send counted as delivered.");
+StartBurst();
+Check(!SkipAt(341) && !SkipAt(431), "Long pause must reset the retry streak.");
+StartBurst();
+Check(!SkipAt(229) && SkipAt(269), "Minimum retry gap must be 40 ms.");
+StartBurst();
+Check(SkipAt(340), "A 150 ms retry gap should qualify.");
+StartBurst();
+Check(!SkipAt(300, enabled: false) && !SkipAt(420, enabled: false) && !SkipAt(501), "Expired feedback must disable backoff.");
+retryWindow = new EventRetryWindow();
+Check(!SkipAt(10) && !SkipAt(110) && !SkipAt(210) && !SkipAt(310), "Missing feedback history must disable backoff.");
+StartBurst();
+retryPacket[27]++;
+Check(!SkipAt(280), "Changed body must be sent.");
+StartBurst();
+retryPacket[^5] = 0x86;
+Check(!SkipAt(280), "Mid-round sync must have separate IDs.");
+StartBurst();
+BitConverter.TryWriteBytes(retryPacket.AsSpan(9), 12f);
+Check(SkipAt(280), "Initial sync did not back off.");
+BitConverter.TryWriteBytes(retryPacket.AsSpan(9), 1f);
+Check(!SkipAt(310) && !SkipAt(410), "Round transition retained retry history.");
+StartBurst();
+BitConverter.TryWriteBytes(retryPacket.AsSpan(5), 5f);
+Check(!SkipAt(280), "End-round countdown must pass through.");
+Console.WriteLine("Event retry timing, loss recovery, ACK progress, changing bodies and round reset: PASS");
 var noise = new byte[70000];
 rng.NextBytes(noise);
 Check(!codec.TryEncodeLarge(noise, out _), "Oversize wire output should defer to the game.");

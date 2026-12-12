@@ -37,7 +37,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'docs/technical.md') -Destination $docsDir.FullName
 
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE') -Destination $modDir
-    $zip = Join-Path $stage 'ZstdNet-Barotrauma-0.6.4.zip'
+    $zip = Join-Path $stage 'ZstdNet-Barotrauma-0.6.5.zip'
     Compress-Archive -LiteralPath $modDir -DestinationPath $zip
     Move-Item -LiteralPath $zip -Destination $distDir -Force
     Write-Host "Package: $(Join-Path $distDir (Split-Path -Leaf $zip))"
