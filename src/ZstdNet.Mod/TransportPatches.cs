@@ -3,8 +3,12 @@ using System;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using Barotrauma;
 using Barotrauma.Networking;
 using HarmonyLib;
+#if CLIENT
+using System.Collections.Immutable;
+#endif
 #if SERVER
 using Lidgren.Network;
 #endif
@@ -26,6 +30,8 @@ internal sealed class TransportPatches : IDisposable
 #endif
     private readonly ConditionalWeakTable<NetworkConnection, PeerState> peers = new();
     private static TransportPatches? current;
+    private const int P2PSinglePacketLimit = 1100;
+    private bool p2pEnabled;
 #if CLIENT
     private static PropertyInfo? serverConnectionProperty;
 #endif
@@ -35,6 +41,7 @@ internal sealed class TransportPatches : IDisposable
     {
         internal IWriteMessage? Message;
         internal bool CanCompress;
+        internal bool IsP2P;
         internal int RawBytes, ProcessedBytes;
         internal long? CodecTicks;
     }
@@ -69,9 +76,26 @@ internal sealed class TransportPatches : IDisposable
 
     internal PeerState State(NetworkConnection connection) => peers.GetValue(connection, static _ => new PeerState());
 
+    internal static bool SupportsConnection(NetworkConnection connection)
+    {
+        var type = connection.GetType().Name;
+        if (type == "LidgrenConnection") return true;
+        if (current?.p2pEnabled != true || type != "SteamP2PConnection") return false;
+#if SERVER
+        // The host's local pipe also carries copies of relayed messages.
+        return !ReferenceEquals(connection, GameMain.Server?.OwnerConnection);
+#else
+        return true;
+#endif
+    }
+
 #if CLIENT
-    internal static NetworkConnection? ResolveConnection(object? peer) =>
-        peer?.GetType().Name == "LidgrenClientPeer" ? serverConnectionProperty?.GetValue(peer) as NetworkConnection : null;
+    internal static NetworkConnection? ResolveConnection(object? peer)
+    {
+        if (peer?.GetType().Name is not ("LidgrenClientPeer" or "P2PClientPeer")) return null;
+        var connection = serverConnectionProperty?.GetValue(peer) as NetworkConnection;
+        return connection != null && SupportsConnection(connection) ? connection : null;
+    }
 #endif
 
     internal void Install()
@@ -83,11 +107,14 @@ internal sealed class TransportPatches : IDisposable
         var peerType = assembly.GetType("Barotrauma.Networking.LidgrenClientPeer", throwOnError: true)!;
         serverConnectionProperty = AccessTools.Property(peerType, "ServerConnection")
             ?? throw new MissingMemberException("ServerConnection");
-        var send = AccessTools.DeclaredMethod(peerType, "Send", new[] { typeof(IWriteMessage), typeof(DeliveryMethod), typeof(bool) });
+        var p2pType = assembly.GetType("Barotrauma.Networking.P2PClientPeer");
+        var signature = new[] { typeof(IWriteMessage), typeof(DeliveryMethod), typeof(bool) };
 #else
         var peerType = assembly.GetType("Barotrauma.Networking.LidgrenServerPeer", throwOnError: true)!;
-        var send = AccessTools.DeclaredMethod(peerType, "Send", new[] { typeof(IWriteMessage), typeof(NetworkConnection), typeof(DeliveryMethod), typeof(bool) });
+        var p2pType = assembly.GetType("Barotrauma.Networking.P2PServerPeer");
+        var signature = new[] { typeof(IWriteMessage), typeof(NetworkConnection), typeof(DeliveryMethod), typeof(bool) };
 #endif
+        var send = AccessTools.DeclaredMethod(peerType, "Send", signature);
         var prepare = AccessTools.DeclaredMethod(typeof(WriteOnlyMessage), "PrepareForSending",
             new[] { typeof(bool), typeof(bool).MakeByRefType(), typeof(int).MakeByRefType() });
         var readType = assembly.GetType("Barotrauma.Networking.ReadOnlyMessage", throwOnError: true)!;
@@ -106,6 +133,20 @@ internal sealed class TransportPatches : IDisposable
             harmony.Patch(send, prefix: Patch(nameof(SendPrefix)), finalizer: Patch(nameof(SendFinalizer)));
             harmony.Patch(prepare, prefix: Patch(nameof(PrepareLarge), Priority.Last), postfix: Patch(nameof(PreparePostfix), Priority.Last));
             harmony.Patch(read, prefix: Patch(nameof(ReadPrefix)), postfix: Patch(nameof(ReadPostfix)));
+            try
+            {
+                var p2pSend = p2pType?.GetMethod("Send", BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public,
+                    null, signature, null) ?? throw new MissingMethodException("P2P Send");
+                harmony.Patch(p2pSend, prefix: Patch(nameof(SendPrefix)), finalizer: Patch(nameof(SendFinalizer)));
+                p2pEnabled = true;
+#if CLIENT
+                if (MeasureTraffic) InstallFragmentCounter(assembly);
+#endif
+            }
+            catch (Exception error)
+            {
+                Console.WriteLine($"[ZstdNet] P2P compression unavailable: {error.Message}");
+            }
 #if SERVER
             InstallFinalizeFilter(peerType);
 #endif
@@ -118,6 +159,30 @@ internal sealed class TransportPatches : IDisposable
             throw;
         }
     }
+
+#if CLIENT
+    // P2P reassembly returns raw bytes directly and skips the ReadOnlyMessage constructor.
+    private void InstallFragmentCounter(Assembly assembly)
+    {
+        try
+        {
+            var type = assembly.GetType("Barotrauma.Networking.MessageDefragmenter", throwOnError: true)!;
+            var process = AccessTools.DeclaredMethod(type, "ProcessIncomingFragment");
+            if (process?.ReturnType == typeof(Option<ImmutableArray<byte>>))
+                harmony.Patch(process, postfix: Patch(nameof(CountReassembled)));
+        }
+        catch (Exception error)
+        {
+            Console.WriteLine($"[ZstdNet] P2P fragment statistics unavailable: {error.Message}");
+        }
+    }
+
+    private static void CountReassembled(Option<ImmutableArray<byte>> __result)
+    {
+        if (current is { enabled: true, MeasureTraffic: true } instance && __result.TryUnwrap(out var data))
+            instance.Incoming.Record(data.Length, data.Length, null);
+    }
+#endif
 
 #if SERVER
     private void InstallFinalizeFilter(Type peerType)
@@ -235,9 +300,13 @@ internal sealed class TransportPatches : IDisposable
     {
         previous = scope;
         scope = default;
-        if (current is not { enabled: true } instance || connection == null || message.LengthBytes <= 0)
+        if (current is not { enabled: true } instance || connection == null || message.LengthBytes <= 0 ||
+            !SupportsConnection(connection))
             return;
         scope.Message = message;
+        scope.IsP2P = connection.GetType().Name == "SteamP2PConnection";
+        // The game fragments the original buffer, not the result of PrepareForSending.
+        if (scope.IsP2P && message.LengthBytes > P2PSinglePacketLimit) return;
         if (!allowCompression || message.LengthBytes > PacketCodec.MaximumGameMessage) return;
 #if SERVER
         // Even a short finalize reply needs a send scope for reliable duplicate detection.
@@ -302,7 +371,7 @@ internal sealed class TransportPatches : IDisposable
     {
         if (current is not { enabled: true } instance || !ReferenceEquals(scope.Message, __instance)) return;
         scope.RawBytes = __instance.LengthBytes;
-        scope.ProcessedBytes = __2;
+        scope.ProcessedBytes = scope.IsP2P && __2 > P2PSinglePacketLimit ? scope.RawBytes : __2;
         if (!__0 || !scope.CanCompress) return;
         // Respect an earlier patch that transformed or replaced the game's payload.
         int baseline = __2;
@@ -328,7 +397,7 @@ internal sealed class TransportPatches : IDisposable
         out (int Bytes, long Start, long? CodecTicks) __state)
     {
         __state = default;
-        if (current is not { enabled: true } instance || __4 == null || __4.GetType().Name != "LidgrenConnection") return;
+        if (current is not { enabled: true } instance || __4 == null || !SupportsConnection(__4)) return;
         __state.Bytes = __3;
         if (!__1 || __2 < 0 || __3 < 4 || __2 > __0.Length - __3 ||
             !instance.peers.TryGetValue(__4, out var state) || !state.CanDecode)

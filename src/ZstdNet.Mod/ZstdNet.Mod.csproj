@@ -6,7 +6,7 @@
     <Side Condition="'$(Side)' == ''">Client</Side>
     <AssemblyName>ZstdNet$(Side)</AssemblyName>
     <Company>ZstdNet</Company>
-    <Version>0.6.3</Version>
+    <Version>0.6.4</Version>
     <GameVersion>1.15.38.1</GameVersion>
     <DefineConstants Condition="'$(Side)' == 'Client'">$(DefineConstants);CLIENT</DefineConstants>
     <DefineConstants Condition="'$(Side)' == 'Server'">$(DefineConstants);SERVER</DefineConstants>

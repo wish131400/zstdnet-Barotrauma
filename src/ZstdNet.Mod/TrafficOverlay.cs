@@ -59,10 +59,10 @@ internal sealed class TrafficOverlay : IDisposable
 
     private void UpdateLabels()
     {
-        if (p2p) status = text.PeerToPeer;
-        else if (connection == null) status = text.Offline;
+        if (connection == null) status = p2p ? text.PeerToPeer : text.Offline;
         else if (encodeCost == null) status = text.Sampling;
         else status = negotiated ? text.Both : downstream ? text.ReceiveOnly : text.Inactive;
+        if (p2p && connection != null) status = $"P2P · {status}";
         timing = encodeCost == null ? "" : string.Format(text.Timing, encodeCost, decodeCost);
         measuredLine = 0;
     }

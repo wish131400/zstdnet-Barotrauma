@@ -51,7 +51,7 @@ public sealed class ZstdNetPlugin : IBarotraumaPlugin
             PluginServiceProvider.GetService<ISimpleHookService>()
                 .RegisterHook<PluginOnPostUpdateDelegate>(OnUpdate);
             sampleStart = Stopwatch.GetTimestamp();
-            Console.WriteLine($"[ZstdNet] UDP compression ready. Level {TransportPatches.Level}, protocol {PacketCodec.ProtocolVersion}.");
+            Console.WriteLine($"[ZstdNet] Compression ready. Level {TransportPatches.Level}, protocol {PacketCodec.ProtocolVersion}.");
         }
         catch (Exception error)
         {
@@ -108,7 +108,7 @@ public sealed class ZstdNetPlugin : IBarotraumaPlugin
     private void ReceiveHello(Capability message, Client client)
     {
         if (transport == null || networking == null || client.Connection is not { } conn ||
-            conn.GetType().Name != "LidgrenConnection" || message.Version != PacketCodec.ProtocolVersion ||
+            !TransportPatches.SupportsConnection(conn) || message.Version != PacketCodec.ProtocolVersion ||
             message.Nonce <= 0) return;
 
         var state = transport.State(conn);
@@ -139,7 +139,7 @@ public sealed class ZstdNetPlugin : IBarotraumaPlugin
         overlay.UpdateInput();
         var peer = GameMain.Client is { } client ? clientPeer?.GetValue(client) : null;
         var connection = TransportPatches.ResolveConnection(peer);
-        bool p2p = peer?.GetType().Name is "P2PClientPeer" or "P2POwnerPeer";
+        bool p2p = peer?.GetType().Name == "P2POwnerPeer" || connection?.GetType().Name == "SteamP2PConnection";
         if (overlay.SetConnection(connection, p2p))
         {
             transport.Outgoing.Take();
