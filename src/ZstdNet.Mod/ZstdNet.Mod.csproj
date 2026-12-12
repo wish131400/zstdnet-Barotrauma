@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Side Condition="'$(Side)' == ''">Client</Side>
+    <AssemblyName>ZstdNet$(Side)</AssemblyName>
+    <Company>ZstdNet</Company>
+    <Version>0.6.3</Version>
+    <GameVersion>1.15.38.1</GameVersion>
+    <DefineConstants Condition="'$(Side)' == 'Client'">$(DefineConstants);CLIENT</DefineConstants>
+    <DefineConstants Condition="'$(Side)' == 'Server'">$(DefineConstants);SERVER</DefineConstants>
+    <OutputPath>bin/$(Side)/$(Configuration)/</OutputPath>
+    <IntermediateOutputPath>obj/$(Side)/$(Configuration)/</IntermediateOutputPath>
+    <GameAssembly Condition="'$(Side)' == 'Client'">Barotrauma</GameAssembly>
+    <GameAssembly Condition="'$(Side)' == 'Server'">DedicatedServer</GameAssembly>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="GameVersion" Value="$(GameVersion)" />
+    <ProjectReference Include="../ZstdNet.Core/ZstdNet.Core.csproj" />
+    <Reference Include="$(GameAssembly)"><HintPath>$(GameDir)/$(GameAssembly).dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="BarotraumaCore"><HintPath>$(GameDir)/BarotraumaCore.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="MonoGame.Framework.Windows.NetStandard" Condition="'$(Side)' == 'Client'"><HintPath>$(GameDir)/MonoGame.Framework.Windows.NetStandard.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="XNATypes" Condition="'$(Side)' == 'Client'"><HintPath>$(GameDir)/XNATypes.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Lidgren.NetStandard"><HintPath>$(GameDir)/Lidgren.NetStandard.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(GameDir)/0Harmony.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="System.Collections.Immutable"><HintPath>$(GameDir)/System.Collections.Immutable.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="System.Reflection.Metadata"><HintPath>$(GameDir)/System.Reflection.Metadata.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+  <Target Name="CheckReferences" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(GameDir)/$(GameAssembly).dll')" Text="Specify -p:GameDir=... containing $(GameAssembly).dll." />
+  </Target>
+</Project>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PluginInfos notsyncedinmultiplayer="true">
+  <MainAssemblyInfo assemblypath="%ModDir%/bin/ZstdNetClient.dll" targets="Client" />
+  <MainAssemblyInfo assemblypath="%ModDir%/bin/ZstdNetServer.dll" targets="Server" />
+  <ExtraAssemblyInfo assemblypath="%ModDir%/bin/ZstdSharp.dll" />
+  <ExtraAssemblyInfo assemblypath="%ModDir%/bin/ZstdNet.Core.dll" />
+</PluginInfos>
